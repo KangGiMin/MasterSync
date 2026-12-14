@@ -1,0 +1,36 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    font-family: 'Segoe UI', 'Apple SD Gothic Neo', 'Malgun Gothic', system-ui, sans-serif;
+    background: #101019;
+    color: #f4f1fd;
+    -webkit-font-smoothing: antialiased;
+  }
+  body, #root { height: 100vh; margin: 0; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #ad95ff; outline-offset: 3px; }
+  ::selection { background: #795ae9; color: #fff; }
+  * { scrollbar-width: thin; scrollbar-color: #3c3455 transparent; }
+}
+
+@layer components {
+  .app-surface { background: radial-gradient(ellipse at 100% -20%, #292041 0%, transparent 58%), #101019; }
+  .titlebar { -webkit-app-region: drag; }
+  .titlebar button { -webkit-app-region: no-drag; }
+  .icon-button { @apply inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#a39ab8] transition hover:bg-[#29243a] hover:text-white disabled:opacity-40; }
+  .panel { @apply rounded-xl border border-[#2c283d] bg-[#191625]; }
+  .action { @apply flex w-full min-w-0 items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left text-[13px] font-semibold leading-5 transition disabled:cursor-not-allowed disabled:opacity-45; }
+  .primary { @apply border-[#ab92fc]/50 bg-[#a589f6] text-[#1b102c] shadow-[0_4px_18px_#9469f538] hover:bg-[#ba9efa] active:bg-[#9374ed]; }
+  .secondary { @apply border-[#3b3150] bg-[#211a2f] text-[#eae1ff] hover:bg-[#2b223d] active:bg-[#342847]; }
+  .input { @apply w-full rounded-lg border border-[#39334c] bg-[#14111e] px-2.5 py-2 text-xs text-[#f4f1fd] placeholder:text-[#8b819e] disabled:opacity-60; }
+  .small-button { @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#3e3455] bg-[#241d33] px-2.5 py-1.5 text-[11px] font-semibold text-[#e5d7ff] transition hover:bg-[#34284a] disabled:opacity-40; }
+  .check-option { @apply flex cursor-pointer items-center gap-1.5 rounded-md py-1.5 text-[12px] text-[#d8d0e7] hover:text-white; }
+  .progress-track { @apply block h-1.5 w-full overflow-hidden rounded-full bg-[#2e263e]; appearance: none; }
+  .progress-track::-webkit-progress-bar { background: #2e263e; }
+  .progress-track::-webkit-progress-value { background: linear-gradient(90deg, #805ce7, #be9aff); border-radius: inherit; transition: width 200ms ease; }
+  .settings-dialog { @apply w-[calc(100%-24px)] max-w-[376px] overflow-hidden rounded-2xl border border-[#403653] bg-[#1b1728] text-[#f4f1fd] shadow-2xl; max-height: calc(100vh - 24px); }
+  .settings-dialog::backdrop { background: #090710a6; backdrop-filter: blur(3px); }
+}

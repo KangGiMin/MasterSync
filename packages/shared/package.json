@@ -1,0 +1,20 @@
+{
+  "name": "shared",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./auth": "./dist/auth.js",
+    "./browser-bridge": "./dist/browser-bridge.js",
+    "./crypto": "./dist/crypto.js",
+    "./realtime": "./dist/realtime.js",
+    "./path-normalizer": "./dist/path-normalizer.js"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit --composite false --incremental false"
+  },
+  "dependencies": { "zod": "^4.0.0" },
+  "license": "ISC"
+}

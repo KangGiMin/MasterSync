@@ -1,0 +1,16 @@
+{
+  "name": "extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -b ../shared && tsc -p tsconfig.json && node --experimental-strip-types scripts/build.ts",
+    "typecheck": "tsc -b ../shared && tsc -p tsconfig.json"
+  },
+  "dependencies": { "shared": "1.0.0" },
+  "devDependencies": {
+    "@types/chrome": "^0.1.0",
+    "esbuild": "^0.21.5"
+  },
+  "license": "ISC"
+}

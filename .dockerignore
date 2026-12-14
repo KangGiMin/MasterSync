@@ -1,0 +1,14 @@
+.git
+.npm-cache
+.env
+.env.*
+**/.env
+**/.env.*
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+**/*.log
+**/coverage
+packages/agent
+packages/extension
+packages/*/tests

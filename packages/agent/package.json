@@ -1,0 +1,44 @@
+{
+  "name": "agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "productName": "Workspace Sync",
+  "main": "dist/desktop/main.js",
+  "exports": {
+    "./adapters": "./dist/adapters/index.js",
+    "./git": "./dist/git/GitSyncManager.js"
+  },
+  "engines": {
+    "node": ">=22.9.0"
+  },
+  "scripts": {
+    "build": "tsc -b && tsc -p tsconfig.renderer.json && node --experimental-strip-types scripts/build-renderer.ts",
+    "typecheck": "tsc -b ../shared && tsc --noEmit --composite false --incremental false && tsc -p tsconfig.renderer.json",
+    "start": "electron .",
+    "start:bridge": "node --env-file-if-exists=../../.env --env-file-if-exists=.env dist/main.js",
+    "dev": "npm run build && npm start"
+  },
+  "dependencies": {
+    "jsonc-parser": "^3.3.1",
+    "lucide-react": "^0.468.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "shared": "1.0.0",
+    "socket.io-client": "^4.8.0",
+    "ws": "^8.18.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@rollup/plugin-commonjs": "28.0.6",
+    "@rollup/plugin-node-resolve": "16.0.3",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.5.0",
+    "electron": "^45.7.0",
+    "esbuild": "^0.21.5",
+    "postcss": "^8.0.0",
+    "tailwindcss": "^3.4.17"
+  },
+  "license": "ISC"
+}
