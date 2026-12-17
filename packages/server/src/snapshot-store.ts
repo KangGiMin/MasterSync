@@ -1,8 +1,9 @@
 import type { EncryptedWorkspaceSnapshot } from 'shared';
 import type { SnapshotNotice, StoredSnapshot } from 'shared/realtime';
-import type { DeviceIdentity } from './auth/tokens.js';
+import type { SessionIdentity } from './auth/tokens.js';
 import type { Database, Queryable } from './db.js';
 import { RETAINED_SNAPSHOTS, SNAPSHOT_PAGE_SIZE } from './repository.js';
+import { lockActiveSession } from './session-lock.js';
 
 const NOTICE_COLUMNS = 'id, source_device_id AS "sourceDeviceId", created_at AS "createdAt"';
 const SNAPSHOT_COLUMNS = `${NOTICE_COLUMNS}, encrypted_payload AS "encryptedPayload", iv, auth_tag AS "authTag"`;
@@ -15,7 +16,7 @@ function toWire<Row extends NoticeRow>(row: Row): Omit<Row, 'createdAt'> & { cre
   return { ...fields, createdAt: createdAt.toISOString() };
 }
 
-export async function saveSnapshot(db: Database, identity: DeviceIdentity, envelope: EncryptedWorkspaceSnapshot):
+export async function saveSnapshot(db: Database, identity: SessionIdentity, envelope: EncryptedWorkspaceSnapshot):
 Promise<{ snapshot: SnapshotNotice; inserted: boolean } | null> {
   const { userId, deviceId } = identity;
   const { encryptedPayload, iv, authTag } = envelope;
@@ -26,9 +27,7 @@ Promise<{ snapshot: SnapshotNotice; inserted: boolean } | null> {
     );
     if (!owner) return null;
 
-    const { rows: [device] } = await client.query<{ id: string }>(`
-      SELECT id FROM workspace_sync.devices WHERE user_id = $1 AND id = $2 FOR KEY SHARE`, [userId, deviceId]);
-    if (!device) return null;
+    if (!await lockActiveSession(client, identity)) return null;
 
     const args = [userId, deviceId, encryptedPayload, iv, authTag];
     const { rows: [existing] } = await client.query<NoticeRow>(`
@@ -56,11 +55,26 @@ Promise<{ snapshot: SnapshotNotice; inserted: boolean } | null> {
   });
 }
 
-export async function latestSnapshot(db: Queryable, { userId, deviceId }: DeviceIdentity): Promise<StoredSnapshot | null> {
+export async function latestSnapshot(db: Queryable, { userId, deviceId, sessionId }: SessionIdentity): Promise<StoredSnapshot | null> {
   const { rows: [snapshot] } = await db.query<SnapshotRow>(`
     SELECT ${SNAPSHOT_COLUMNS} FROM workspace_sync.workspace_snapshots
-    WHERE user_id = $1 AND EXISTS (SELECT 1 FROM workspace_sync.devices WHERE user_id = $1 AND id = $2)
-    ORDER BY created_at DESC, id DESC LIMIT 1`, [userId, deviceId]);
+    WHERE user_id = $1 AND EXISTS (
+      SELECT 1 FROM workspace_sync.refresh_sessions WHERE user_id = $1 AND device_id = $2 AND session_id = $3 AND expires_at > now()
+    )
+    ORDER BY created_at DESC, id DESC LIMIT 1`, [userId, deviceId, sessionId]);
+  return snapshot ? toWire(snapshot) : null;
+}
+
+export async function snapshotNotices(db: Queryable, userId: string): Promise<SnapshotNotice[]> {
+  const { rows } = await db.query<NoticeRow>(`
+    SELECT ${NOTICE_COLUMNS} FROM workspace_sync.workspace_snapshots WHERE user_id = $1
+    ORDER BY created_at DESC, id DESC LIMIT $2`, [userId, RETAINED_SNAPSHOTS]);
+  return rows.map(toWire);
+}
+
+export async function findSnapshot(db: Queryable, userId: string, snapshotId: string): Promise<StoredSnapshot | null> {
+  const { rows: [snapshot] } = await db.query<SnapshotRow>(`
+    SELECT ${SNAPSHOT_COLUMNS} FROM workspace_sync.workspace_snapshots WHERE user_id = $1 AND id = $2`, [userId, snapshotId]);
   return snapshot ? toWire(snapshot) : null;
 }
 

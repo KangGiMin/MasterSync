@@ -2,16 +2,22 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { browserTabSchema, type BrowserTabSnapshot } from 'shared';
+import { browserTabSchema, hasLocalPathInBrowserTitle, hasLocalPathInWebUrl, type BrowserTabSnapshot } from 'shared';
 import {
   browserNavigationUrl, BROWSER_BRIDGE_PORT, type BridgeRestoreResult, type BridgeWindow,
 } from 'shared/browser-bridge';
 import type { PathNormalizer } from 'shared/path-normalizer';
-import { BridgeSocketServer } from './BridgeSocketServer.js';
+import { BridgeSocketServer, BrowserProfilesAmbiguous } from './BridgeSocketServer.js';
 import { CdpBrowser } from './CdpBrowser.js';
 import { defaultBrowserAdapter, type IRestoreAdapter } from './DefaultBrowser.js';
 
-type CaptureResult = { source: 'extension' | 'cdp' | 'unavailable'; tabs: BrowserTabSnapshot[] };
+export { BrowserProfilesAmbiguous };
+
+type CaptureResult = {
+  source: 'extension' | 'cdp' | 'unavailable';
+  tabs: BrowserTabSnapshot[];
+  privacy?: { omittedTabs: number; clearedTitles: number };
+};
 type RestoreResult = BridgeRestoreResult & { source: 'extension' | 'cdp' | 'cdp+os' | 'os' | 'unavailable' };
 
 export interface ICaptureAdapter {
@@ -50,12 +56,13 @@ export class BrowserBridge implements ICaptureAdapter {
 
   async collectTabs(): Promise<CaptureResult> {
     const [extension] = await Promise.allSettled([this.transport.request({ type: 'GET_TABS', id: randomUUID() })]);
+    if (extension.status === 'rejected' && extension.reason instanceof BrowserProfilesAmbiguous) throw extension.reason;
     if (extension.status === 'fulfilled' && extension.value?.type === 'TABS') {
-      return { source: 'extension', tabs: this.toSnapshotTabs(extension.value.windows) };
+      return { source: 'extension', ...this.toSnapshotTabs(extension.value.windows) };
     }
 
     const [cdp] = await Promise.allSettled([this.cdp.list()]);
-    if (cdp.status === 'fulfilled') return { source: 'cdp', tabs: this.toSnapshotTabs(cdp.value) };
+    if (cdp.status === 'fulfilled') return { source: 'cdp', ...this.toSnapshotTabs(cdp.value) };
     return { source: 'unavailable', tabs: [] };
   }
 
@@ -65,8 +72,9 @@ export class BrowserBridge implements ICaptureAdapter {
     return request;
   }
 
-  private toSnapshotTabs(windows: BridgeWindow[]): BrowserTabSnapshot[] {
-    return windows.flatMap(({ windowId, tabs }) => tabs.flatMap((tab) => {
+  private toSnapshotTabs(windows: BridgeWindow[]): Omit<CaptureResult, 'source'> {
+    const privacy = { omittedTabs: 0, clearedTitles: 0 };
+    const tabs = windows.flatMap(({ windowId, tabs }) => tabs.flatMap((tab) => {
       const local = browserNavigationUrl(tab.url);
       if (!local) return [];
       let url = local;
@@ -82,14 +90,24 @@ export class BrowserBridge implements ICaptureAdapter {
         } catch {
           return [];
         }
+      } else if (hasLocalPathInWebUrl(local)) {
+        privacy.omittedTabs++;
+        return [];
+      } else if (hasLocalPathInBrowserTitle(title)) {
+        privacy.clearedTitles++;
+        title = '';
       }
       const parsed = browserTabSchema.safeParse({ ...tab, windowId, url, title });
       return parsed.success ? [parsed.data] : [];
     }));
+    return privacy.omittedTabs || privacy.clearedTitles ? { tabs, privacy } : { tabs };
   }
 
   private async localNavigationUrl(value: string): Promise<string | undefined> {
-    if (!value.startsWith('file:')) return browserNavigationUrl(value);
+    if (!value.startsWith('file:')) {
+      const url = browserNavigationUrl(value);
+      return url && !hasLocalPathInWebUrl(url) ? url : undefined;
+    }
     const normalizer = this.pathNormalizer;
     if (!normalizer) return undefined;
 
@@ -137,9 +155,9 @@ export class BrowserBridge implements ICaptureAdapter {
     }
 
     const [listed] = await Promise.allSettled([this.cdp.list()]);
-    const seen = new Set<string>();
+    const existing = new Map<string, number>();
     if (listed.status === 'fulfilled') {
-      for (const window of listed.value) for (const tab of window.tabs) seen.add(tab.url);
+      for (const window of listed.value) for (const tab of window.tabs) existing.set(tab.url, (existing.get(tab.url) ?? 0) + 1);
     }
     const destination: RestoreResult = {
       source: listed.status === 'fulfilled' ? 'cdp' : this.fallback ? 'os' : 'unavailable',
@@ -148,8 +166,12 @@ export class BrowserBridge implements ICaptureAdapter {
     let useCdp = listed.status === 'fulfilled';
     for (const window of groups) {
       for (const { url } of window.tabs.sort((a, b) => a.tabIndex - b.tabIndex)) {
-        if (seen.has(url)) { destination.skipped++; continue; }
-        seen.add(url);
+        const copies = existing.get(url) ?? 0;
+        if (copies > 0) {
+          existing.set(url, copies - 1);
+          destination.skipped++;
+          continue;
+        }
         if (useCdp) {
           const [open] = await Promise.allSettled([this.cdp.open(url)]);
           if (open.status === 'fulfilled' && open.value === 'unavailable') {

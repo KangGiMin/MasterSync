@@ -3,10 +3,11 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { decodeJwt, SignJWT } from 'jose';
+import pg from 'pg';
 import type { WorkspaceSnapshot } from 'shared';
 import { decryptWorkspaceSnapshot, encryptWorkspaceSnapshot } from 'shared/crypto';
 import { createApp } from '../dist/app.js';
-import { initializeDatabase } from '../dist/db.js';
+import { createPool, initializeDatabase } from '../dist/db.js';
 import { readEnv } from '../dist/env.js';
 
 const jwtSecret = 'integration-test-secret-32-bytes-or-longer';
@@ -36,6 +37,53 @@ describe('server environment', () => {
     }
     assert.throws(() => readEnv({}), /JWT_SECRET, DATABASE_URL, PORT/u);
   });
+
+  it('accepts the database CA as a multiline or escaped PEM value', () => {
+    const pem = '-----BEGIN CERTIFICATE-----\nexample\n-----END CERTIFICATE-----';
+    assert.equal(readEnv({ ...env, DATABASE_SSL_CA: pem }).DATABASE_SSL_CA, pem);
+    assert.equal(readEnv({ ...env, DATABASE_SSL_CA: pem.replaceAll('\n', '\\n') }).DATABASE_SSL_CA, pem);
+  });
+});
+
+it('enforces PostgreSQL certificate verification despite URL SSL options', async () => {
+  const ca = 'certificate from deployment configuration';
+  const pool = createPool('postgresql://user:password@db.example.test/sync?sslmode=disable&sslrootcert=unused.pem&application_name=workspace', { ca });
+  try {
+    const connection = new URL(pool.options.connectionString!);
+    assert.equal(connection.searchParams.get('application_name'), 'workspace');
+    assert.equal(connection.searchParams.has('sslrootcert'), false);
+    assert.deepEqual(new pg.Client(pool.options).ssl, { rejectUnauthorized: true, ca });
+  } finally { await pool.end(); }
+});
+
+it('limits plaintext PostgreSQL to explicitly allowed loopback development URLs', async (test) => {
+  const previousMode = process.env.PGSSLMODE;
+  delete process.env.PGSSLMODE;
+  test.after(() => {
+    if (previousMode === undefined) delete process.env.PGSSLMODE;
+    else process.env.PGSSLMODE = previousMode;
+  });
+  const cases = [
+    { url: 'postgres://localhost/sync', allowed: true, plaintext: true },
+    { url: 'postgres://[::1]/sync', allowed: true, plaintext: true },
+    { url: 'postgres://127.0.0.1/sync', allowed: false, plaintext: false },
+    { url: 'postgres://localhost/sync?host=db.example.test', allowed: true, plaintext: false },
+    { url: 'postgres://db.example.test/sync?sslmode=no-verify', allowed: true, plaintext: false },
+    { url: 'postgresql://localhost/sync?ssl=0', allowed: true, plaintext: false },
+  ];
+  for (const { url, allowed, plaintext } of cases) {
+    const pool = createPool(url, { allowPlaintextLoopback: allowed });
+    try {
+      const ssl = new pg.Client(pool.options).ssl;
+      if (plaintext) assert.equal(ssl, false, url);
+      else assert.deepEqual(ssl, { rejectUnauthorized: true, ca: undefined }, url);
+    } finally { await pool.end(); }
+  }
+
+  process.env.PGSSLMODE = 'verify-full';
+  const pool = createPool('postgres://localhost/sync', { allowPlaintextLoopback: true });
+  try { assert.deepEqual(new pg.Client(pool.options).ssl, { rejectUnauthorized: true, ca: undefined }); }
+  finally { await pool.end(); }
 });
 
 describe('device sessions and snapshot relay', () => {
@@ -85,6 +133,18 @@ describe('device sessions and snapshot relay', () => {
     assert.equal((await db.query('SELECT id FROM workspace_sync.users WHERE id = $1', [userId])).rows.length, 1);
     assert.equal((await db.query('SELECT device_id FROM workspace_sync.refresh_sessions WHERE device_id = $1', [deviceId])).rows.length, 1);
     assert.equal((await api('/snapshots', undefined, accessToken)).status, 200);
+
+    // Simulate upgrading a database that was created before device revocation and session IDs.
+    await db.exec(`ALTER TABLE workspace_sync.devices DROP COLUMN revoked_at;
+      ALTER TABLE workspace_sync.refresh_sessions DROP COLUMN session_id;`);
+    await initializeDatabase((sql) => db.exec(sql));
+    const migrated = await db.query<{ session_id: string }>(
+      'SELECT session_id FROM workspace_sync.refresh_sessions WHERE device_id = $1', [deviceId]);
+    assert.match(migrated.rows[0].session_id, /^[\da-f-]{36}$/u);
+    assert.equal((await api('/snapshots', undefined, accessToken)).status, 401);
+    const login = await api('/auth/login', { email: 'startup-test@example.com', password, deviceId });
+    assert.equal(login.status, 200);
+    assert.equal((await api('/snapshots', undefined, (await login.json() as Session).accessToken)).status, 200);
   });
 
   it('accepts device information on registration and describes invalid input', { timeout: 20_000 }, async () => {
@@ -113,6 +173,7 @@ describe('device sessions and snapshot relay', () => {
     assert.equal(access.exp! - access.iat!, 900);
     assert.equal(refresh.exp! - refresh.iat!, 2_592_000);
     assert.equal(refresh.device_id, session.deviceId);
+    assert.equal(access.sid, refresh.sid);
     assert.equal((await api('/snapshots', undefined, session.refreshToken)).status, 401);
     assert.equal((await api('/auth/login', { email, password: 'invalid-password', device })).status, 401);
     assert.equal((await api('/auth/refresh', {
@@ -123,7 +184,7 @@ describe('device sessions and snapshot relay', () => {
     })).status, 401);
 
     const now = Math.floor(Date.now() / 1000);
-    const expired = await new SignJWT({ device_id: session.deviceId })
+    const expired = await new SignJWT({ device_id: session.deviceId, sid: access.sid })
       .setProtectedHeader({ alg: 'HS256', typ: 'workspace-access+jwt' })
       .setIssuer('workspace-sync').setAudience('workspace-sync:access')
       .setSubject(session.userId).setJti(randomUUID()).setIssuedAt(now - 901)
@@ -141,6 +202,7 @@ describe('device sessions and snapshot relay', () => {
     assert.ok(accepted);
     const rotated = await accepted.json() as Session;
     assert.notEqual(rotated.refreshToken, session.refreshToken);
+    assert.equal(decodeJwt(rotated.accessToken).sid, access.sid);
     assert.equal((await api('/auth/refresh', refreshRequest)).status, 401);
     const lastSeen = await db.query<{ last_seen_at: Date }>(
       'SELECT last_seen_at FROM workspace_sync.devices WHERE id = $1', [session.deviceId],
@@ -149,6 +211,9 @@ describe('device sessions and snapshot relay', () => {
 
     const loginAgain = await api('/auth/login', { email, password, deviceId: session.deviceId });
     assert.equal(loginAgain.status, 200);
+    const replacement = await loginAgain.json() as Session;
+    assert.notEqual(decodeJwt(replacement.accessToken).sid, access.sid);
+    assert.equal((await api('/snapshots', undefined, rotated.accessToken)).status, 401);
     assert.equal((await api('/auth/refresh', {
       deviceId: session.deviceId, refreshToken: rotated.refreshToken,
     })).status, 401);
@@ -198,6 +263,22 @@ describe('device sessions and snapshot relay', () => {
     assert.ok(createdAt);
     assert.deepEqual(storedEnvelope, envelope);
     assert.deepEqual(await decryptWorkspaceSnapshot(storedEnvelope, 'client passphrase'), snapshot);
+
+    const newer = await encryptWorkspaceSnapshot({ ...snapshot, tabs: [] }, 'client passphrase');
+    const secondUpload = await api('/snapshots', newer, secondDevice.accessToken);
+    assert.equal(secondUpload.status, 201);
+    const secondNotice = await secondUpload.json() as { id: string; createdAt: string };
+    const history = await api('/snapshots/history', undefined, secondDevice.accessToken);
+    assert.equal(history.status, 200);
+    assert.deepEqual(await history.json(), { snapshots: [
+      { ...secondNotice, sourceDeviceId: secondDevice.deviceId }, { id, sourceDeviceId, createdAt },
+    ] });
+    const selected = await api(`/snapshots/${id}`, undefined, secondDevice.accessToken);
+    assert.equal(selected.status, 200);
+    assert.deepEqual(await selected.json(), { id, sourceDeviceId, createdAt, ...envelope });
+    assert.equal((await api(`/snapshots/${id}`, undefined, other.accessToken)).status, 404);
+    assert.equal((await api('/snapshots/history')).status, 401);
+    assert.equal((await api('/snapshots/invalid', undefined, owner.accessToken)).status, 400);
 
     const otherList = await api('/snapshots', undefined, other.accessToken);
     assert.deepEqual(await otherList.json(), { snapshots: [], nextCursor: null });

@@ -14,3 +14,4 @@ export {
 } from './snapshot.js';
 export { portablePathSchema, type PortablePath, type UnmappedPath } from './portable-path.js';
 export { gitObjectIdSchema, gitSnapshotMetadataSchema, portableGitRepoUrl, type GitSnapshotMetadata } from './git-snapshot.js';
+export { hasLocalPathInBrowserTitle, hasLocalPathInWebUrl } from './browser-privacy.js';

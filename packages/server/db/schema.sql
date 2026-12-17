@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS workspace_sync.refresh_sessions (
     FOREIGN KEY (user_id, device_id) REFERENCES workspace_sync.devices (user_id, id) ON DELETE CASCADE
 );
 
+ALTER TABLE workspace_sync.devices ADD COLUMN IF NOT EXISTS revoked_at timestamptz;
+ALTER TABLE workspace_sync.refresh_sessions ADD COLUMN IF NOT EXISTS session_id uuid NOT NULL DEFAULT gen_random_uuid ();
+
 ALTER TABLE workspace_sync.users ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE workspace_sync.devices ENABLE ROW LEVEL SECURITY;

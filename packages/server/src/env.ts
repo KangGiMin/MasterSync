@@ -24,6 +24,7 @@ const envSchema = z.object({
     value === value.trim() && Buffer.byteLength(value, 'utf8') >= 32,
   ),
   DATABASE_URL: databaseUrl,
+  DATABASE_SSL_CA: z.string().trim().min(1).transform((value) => value.replaceAll('\\n', '\n')).optional(),
   PORT: z.string().regex(/^[1-9][0-9]{0,4}$/u)
     .transform(Number).pipe(z.number().int().min(1).max(65535)),
 });

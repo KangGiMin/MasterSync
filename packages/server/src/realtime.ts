@@ -41,6 +41,18 @@ export function attachRealtime(app: FastifyInstance, repository: Repository, aut
     namespace.to(room).emit('devices:presence', [...devices.values()].sort((a, b) => a.deviceId.localeCompare(b.deviceId)));
   }
 
+  async function revalidateDevice(identity: DeviceIdentity) {
+    const ids = [...namespace.adapter.rooms.get(deviceRoom(identity)) ?? []];
+    await Promise.allSettled(ids.map(async (id) => {
+      const socket = namespace.sockets.get(id);
+      if (!socket) return;
+      try {
+        if (await repository.findActiveDevice(socket.data.identity)) return;
+      } catch { app.log.error('Socket session revalidation failed'); }
+      socket.disconnect();
+    }));
+  }
+
   namespace.use(async (socket, next) => {
     try {
       if (closing) { next(new Error('internal_error')); return; }
@@ -61,7 +73,12 @@ export function attachRealtime(app: FastifyInstance, repository: Repository, aut
     const room = userRoom(identity.userId);
     if (closing || identity.expiresAt <= Date.now()) { socket.disconnect(); return; }
 
-    const joined = Promise.resolve(socket.join([room, deviceRoom(identity)]));
+    const joined = (async () => {
+      // Register in the device room before checking the session again to cover concurrent revocation.
+      await socket.join(deviceRoom(identity));
+      if (closing || !socket.connected || !await repository.findActiveDevice(identity)) { socket.disconnect(); return; }
+      if (socket.connected) await socket.join(room);
+    })();
     const expiration = setTimeout(() => socket.disconnect(), identity.expiresAt - Date.now());
     expiration.unref();
     socket.once('disconnect', () => {
@@ -87,13 +104,14 @@ export function attachRealtime(app: FastifyInstance, repository: Repository, aut
         try {
           await joined;
           if (closing || !socket.connected) return;
-          if (identity.expiresAt <= Date.now() || !await repository.findDevice(identity)) {
+          if (identity.expiresAt <= Date.now() || !await repository.findActiveDevice(identity)) {
             fail(ack, 'invalid_access_token');
             socket.disconnect();
             return;
           }
           if (closing || !socket.connected) return;
           const result = await action();
+          if (!socket.connected) return;
           if (!result.ok) fail(ack, result.error);
           else if (typeof ack === 'function') ack(result);
         } catch {
@@ -129,5 +147,5 @@ export function attachRealtime(app: FastifyInstance, repository: Repository, aut
     await Promise.allSettled(inFlight);
   });
 
-  return { announce };
+  return { announce, revalidateDevice };
 }

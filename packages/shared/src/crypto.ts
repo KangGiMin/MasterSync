@@ -1,3 +1,4 @@
+import { hasLocalPathInBrowserTitle, hasLocalPathInWebUrl } from './browser-privacy.js';
 import {
   encryptedSnapshotSchema,
   MAX_SNAPSHOT_BYTES,
@@ -55,6 +56,10 @@ export async function encryptWorkspaceSnapshot(
   if (!parsed.success) throw new Error('Invalid workspace snapshot');
   const plaintext = encoder.encode(JSON.stringify(parsed.data));
   if (plaintext.length > MAX_SNAPSHOT_BYTES) throw new Error('Workspace snapshot is too large');
+  const containsLocalPath = 'tabs' in parsed.data
+    ? parsed.data.tabs.some(({ url, title }) => hasLocalPathInWebUrl(url) || hasLocalPathInBrowserTitle(title))
+    : parsed.data.urls.some(hasLocalPathInWebUrl);
+  if (containsLocalPath) throw new Error('Workspace snapshot contains a local path in browser data');
 
   // A fresh salt derives a per-snapshot key even when devices share a passphrase.
   const salt = crypto.getRandomValues(new Uint8Array(SNAPSHOT_SALT_BYTES));

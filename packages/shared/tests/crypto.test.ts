@@ -47,6 +47,34 @@ describe('client snapshot encryption', () => {
     }, 'master passphrase'), /Invalid workspace snapshot/u);
   });
 
+  it('rejects literal and encoded local paths in modern and legacy browser data before encryption', async () => {
+    for (const url of [
+      'https://example.com/?root=C:\\Projects\\private',
+      'https://example.com/?root=%252Fcustom%252Fprivate',
+      'https://example.com/?%2Fcustom%2Fprivate=1',
+      'https://example.com/?root=%FF%3D%252Fcustom%252Fprivate',
+      'https://example.com/?root=file%3A%2F%2F%2FVolumes%2FPrivate',
+      'https://example.com/?next=https%3A%2F%2Fdocs.example.com%2Fview%3Fq%3DReport%2B%252Fcustom%252Fprivate',
+      'https://example.com/preview/D:/Projects/private',
+      'https://example.com/preview/%2Fcustom%2Fprivate',
+      'https://example.com/preview/Users/alex/private',
+      'https://example.com/#/editor?file=%2Fcustom%2Fprivate',
+      'https://example.com/#source=%5C%5Cserver%5Cshare%5Cprivate',
+    ]) {
+      const modern = { ...snapshot, tabs: [{ ...snapshot.tabs[0], url }] };
+      const legacy = { urls: [url], files: [], terminals: [] };
+      for (const candidate of [modern, legacy]) {
+        await assert.rejects(encryptWorkspaceSnapshot(candidate, 'master passphrase'), {
+          message: 'Workspace snapshot contains a local path in browser data',
+        });
+      }
+    }
+    for (const title of ['App (D:\\Projects\\private)', 'Editor · /custom/private', 'file:///Users/alex/private']) {
+      await assert.rejects(encryptWorkspaceSnapshot({ ...snapshot, tabs: [{ ...snapshot.tabs[0], title }] }, 'master passphrase'),
+        /local path in browser data/u);
+    }
+  });
+
   it('keeps the unmapped-path sentinel out of snapshots and their commands', () => {
     for (const field of ['portableCwd', 'lastCommand'] as const) {
       const terminal = { ...snapshot.terminals[0], [field]: '$UNMAPPED/D:\\private' };

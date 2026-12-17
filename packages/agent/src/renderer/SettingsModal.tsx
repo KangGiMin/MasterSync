@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ChevronDown, Copy, FolderOpen, Plus, Trash2, X } from 'lucide-react';
-import { ACCOUNT_PASSWORD_MAX_LENGTH, REGISTRATION_PASSWORD_MIN_LENGTH } from 'shared/auth';
+import { ACCOUNT_PASSWORD_MAX_LENGTH, REGISTRATION_PASSWORD_MIN_LENGTH, type RegisteredDevice } from 'shared/auth';
 import type { ActionResult, SettingsView, WorkspaceApi } from '../desktop/api.js';
 
 interface Props {
@@ -19,6 +19,9 @@ export function SettingsModal({ api, settings, connected, onClose }: Props) {
   const [url, setUrl] = useState(settings.serverUrl);
   const [email, setEmail] = useState(settings.email ?? '');
   const [password, setPassword] = useState('');
+  const [devices, setDevices] = useState<RegisteredDevice[]>();
+  const [targetDevice, setTargetDevice] = useState<RegisteredDevice>();
+  const [confirmationPassword, setConfirmationPassword] = useState('');
   const [pending, setPending] = useState<string>();
   const [notice, setNotice] = useState<{ message: string; error?: boolean }>();
 
@@ -27,6 +30,13 @@ export function SettingsModal({ api, settings, connected, onClose }: Props) {
     element?.showModal();
     return () => element?.close();
   }, []);
+
+  useEffect(() => {
+    if (connected) return;
+    setDevices(undefined);
+    setTargetDevice(undefined);
+    setConfirmationPassword('');
+  }, [connected]);
 
   async function action(key: string, operation: () => Promise<ActionResult>, success: () => void) {
     setPending(key);
@@ -73,6 +83,28 @@ export function SettingsModal({ api, settings, connected, onClose }: Props) {
       setPassword('');
       setName(name.trim());
       setNotice({ message: '계정을 연결했습니다.' });
+    });
+  }
+
+  function loadDevices() {
+    void action('devices', async () => {
+      const result = await api.registeredDevices();
+      if (result.ok) setDevices(result.devices);
+      return result;
+    }, () => {});
+  }
+
+  function revoke(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!targetDevice) return;
+    const { deviceId } = targetDevice;
+    const password = confirmationPassword;
+    setConfirmationPassword('');
+    void action('revoke', () => api.revokeDevice({ deviceId, password }), () => {
+      setTargetDevice(undefined);
+      const revokedAt = new Date().toISOString();
+      setDevices((current) => current?.map((device) => device.deviceId === deviceId ? { ...device, revokedAt } : device));
+      setNotice({ message: '선택한 기기의 접속을 해제했습니다.' });
     });
   }
 
@@ -147,6 +179,41 @@ export function SettingsModal({ api, settings, connected, onClose }: Props) {
                 <button className="small-button" type="button" disabled={!!pending || !email || !password} onClick={() => signIn(true)}>계정 만들기</button>
               </div>
             </form>}
+          {connected && <details className="mt-3 space-y-2 text-[11px]" onToggle={(event) => {
+            if (event.currentTarget.open && !pending) loadDevices();
+          }}>
+            <summary className="cursor-pointer text-[#d4c2ef]">등록 기기 관리</summary>
+            {pending === 'devices' && <p role="status" className="text-[#baadcd]">등록 기기를 불러오는 중…</p>}
+            {devices?.length === 0 && <p className="text-[#baadcd]">등록된 기기가 없습니다.</p>}
+            {devices && <ul className="space-y-1.5">
+              {devices.map((device) => <li key={device.deviceId} className="flex items-center justify-between gap-2 rounded-lg border border-[#352d47] p-2">
+                <div className="min-w-0">
+                  <p className="truncate font-semibold" title={device.deviceName}>{device.deviceName}</p>
+                  <p className="text-[10px] text-[#baadcd]">{device.osType === 'win32' ? 'Windows' : 'macOS'} · 최근 인증 {new Date(device.lastSeenAt).toLocaleString('ko-KR')}</p>
+                </div>
+                {device.deviceId === settings.deviceId ? <span className="shrink-0 text-[#baadcd]">이 기기</span>
+                  : device.revokedAt ? <span className="shrink-0 text-[#baadcd]">접속 해제됨</span>
+                    : <button className="small-button shrink-0" type="button" disabled={!!pending} onClick={() => {
+                      setTargetDevice(device);
+                      setConfirmationPassword('');
+                    }}>접속 해제</button>}
+              </li>)}
+            </ul>}
+            {targetDevice && <form className="space-y-2 rounded-lg border border-rose-400/30 p-2" onSubmit={revoke}>
+              <label className="block space-y-1">{targetDevice.deviceName}의 접속을 해제하려면 계정 비밀번호를 입력하세요.
+                <input className="input" type="password" autoComplete="current-password" value={confirmationPassword}
+                  required maxLength={ACCOUNT_PASSWORD_MAX_LENGTH} disabled={!!pending} onChange={(event) => setConfirmationPassword(event.target.value)} />
+              </label>
+              <div className="flex gap-2">
+                <button className="small-button !border-rose-400/50 !text-rose-200" type="submit" disabled={!!pending || !confirmationPassword}>접속 해제 확인</button>
+                <button className="small-button" type="button" disabled={!!pending} onClick={() => {
+                  setTargetDevice(undefined);
+                  setConfirmationPassword('');
+                }}>취소</button>
+              </div>
+            </form>}
+            <button className="small-button" type="button" disabled={!!pending} onClick={loadDevices}>기기 목록 새로고침</button>
+          </details>}
         </section>
 
         <details className="mt-3 border-t border-[#362d49] pt-3 text-[11px]">

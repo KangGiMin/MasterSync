@@ -20,6 +20,7 @@ import type {
   WorkspaceApi,
 } from "../desktop/api.js";
 import { SettingsModal } from "./SettingsModal.js";
+import { BackupHistoryModal } from "./BackupHistoryModal.js";
 
 declare global {
   interface Window {
@@ -114,6 +115,7 @@ function Dashboard({ api }: { api: WorkspaceApi }) {
   const [state, setState] = useState<DesktopState>();
   const [bootError, setBootError] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [preferenceError, setPreferenceError] = useState<string>();
   useEffect(() => {
     const unsubscribe = api.subscribe(setState);
@@ -152,8 +154,9 @@ function Dashboard({ api }: { api: WorkspaceApi }) {
   const busy = !!state.operation.kind;
   const ready =
     state.connection === "online" && state.settings.passphraseConfigured;
+  const canBackup = state.connection !== "signed-out" && state.settings.passphraseConfigured;
   const act = (kind: "push" | "pull") => {
-    if (ready) void api[kind]();
+    if (kind === "push" ? canBackup : ready) void api[kind]();
     else setSettingsOpen(true);
   };
   async function toggle(key: keyof SyncPreferences, enabled: boolean) {
@@ -243,6 +246,15 @@ function Dashboard({ api }: { api: WorkspaceApi }) {
             <span className="flex-1">최근 환경 불러오기</span>
             <span className="text-[10px] text-[#b4a2cb]">Pull</span>
           </button>
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <button type="button" className="text-[#bda9df] hover:text-[#e9dbff] disabled:opacity-50" disabled={!ready || busy}
+              onClick={() => setHistoryOpen(true)}>백업 기록</button>
+            {state.pendingBackups > 0 && <div className="flex items-center gap-2">
+              <span className="text-amber-200" role="status">전송 대기 {state.pendingBackups}개</span>
+              <button type="button" className="text-[#bda9df] hover:text-[#e9dbff] disabled:opacity-50" disabled={state.connection !== "online"}
+                onClick={() => void api.retryBackups()}>다시 보내기</button>
+            </div>}
+          </div>
           {!ready && (
             <button
               onClick={() => setSettingsOpen(true)}
@@ -362,6 +374,7 @@ function Dashboard({ api }: { api: WorkspaceApi }) {
           onClose={() => setSettingsOpen(false)}
         />
       )}
+      {historyOpen && <BackupHistoryModal api={api} state={state} onClose={() => setHistoryOpen(false)} />}
     </div>
   );
 }

@@ -10,12 +10,16 @@ const workspace: WorkspaceApi = {
   },
   hide: () => ipcRenderer.invoke('workspace:hide'),
   push: () => ipcRenderer.invoke('workspace:push'),
-  pull: () => ipcRenderer.invoke('workspace:pull'),
+  pull: (snapshotId) => ipcRenderer.invoke('workspace:pull', snapshotId),
+  backupHistory: () => ipcRenderer.invoke('workspace:backup-history'),
+  retryBackups: () => ipcRenderer.invoke('workspace:retry-backups'),
   setPreference: (key, enabled) => ipcRenderer.invoke('workspace:preference', { key, enabled }),
   pickFolder: () => ipcRenderer.invoke('workspace:pick-folder'),
   saveSettings: (settings) => ipcRenderer.invoke('workspace:settings', settings),
   signIn: (credentials) => ipcRenderer.invoke('workspace:sign-in', credentials),
   signOut: () => ipcRenderer.invoke('workspace:sign-out'),
+  registeredDevices: () => ipcRenderer.invoke('workspace:registered-devices'),
+  revokeDevice: (input) => ipcRenderer.invoke('workspace:revoke-device', input),
   copyBridgeToken: () => ipcRenderer.invoke('workspace:copy-bridge-token'),
 };
 

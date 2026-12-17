@@ -3,7 +3,7 @@ import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { it, type TestContext } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
-import { SignJWT } from 'jose';
+import { decodeJwt, SignJWT } from 'jose';
 import { io, type Socket } from 'socket.io-client';
 import { MAX_ENCRYPTED_PAYLOAD_LENGTH, type EncryptedWorkspaceSnapshot, type WorkspaceSnapshot } from 'shared';
 import { decryptWorkspaceSnapshot, encryptWorkspaceSnapshot } from 'shared/crypto';
@@ -116,7 +116,7 @@ it('authenticates /sync sockets and isolates presence by user and device', { tim
   const owner = await login('presence-owner@example.com', 'Desktop');
   const peer = await login('presence-owner@example.com', 'Laptop', owner.userId);
   const other = await login('presence-other@example.com', 'Other account');
-  const removed = await createTokenService(secret).issue({ userId: owner.userId, deviceId: randomUUID() });
+  const removed = await createTokenService(secret).issue({ userId: owner.userId, deviceId: randomUUID(), sessionId: randomUUID() });
 
   for (const token of [undefined, 'wrong-token', owner.refreshToken, removed.credentials.accessToken]) {
     await assert.rejects(connect(socket(token)), { message: 'invalid_access_token' });
@@ -279,7 +279,7 @@ it('removes expired devices from presence and closes with a live WebSocket', { t
   await connect(watcher);
 
   const now = Math.floor(Date.now() / 1000);
-  const shortToken = await new SignJWT({ device_id: peer.deviceId })
+  const shortToken = await new SignJWT({ device_id: peer.deviceId, sid: decodeJwt(peer.accessToken).sid })
     .setProtectedHeader({ alg: 'HS256', typ: 'workspace-access+jwt' })
     .setIssuer('workspace-sync').setAudience('workspace-sync:access')
     .setSubject(peer.userId).setJti(randomUUID()).setIssuedAt(now)
@@ -296,4 +296,77 @@ it('removes expired devices from presence and closes with a live WebSocket', { t
   const stopped = disconnected(watcher);
   await app.close();
   await stopped;
+});
+
+it('lists offline devices, restricts revocation to the account and terminates a lost device without deleting its backups',
+  { timeout: 20_000 }, async (test) => {
+    const { db, http, login, socket } = await fixture(test);
+    const email = 'revocation-owner@example.com';
+    const owner = await login(email, 'Desktop');
+    const lost = await login(email, 'Lost laptop', owner.userId);
+    const offline = await login(email, 'Offline laptop', owner.userId);
+    const outsider = await login('revocation-other@example.com', 'Other');
+    assert.equal((await http('/auth/devices')).status, 401);
+    const list = async () => (await http('/auth/devices', undefined, owner.accessToken)).json();
+    const devices = (await list()).devices;
+    assert.deepEqual(deviceIds(devices), [owner.deviceId, lost.deviceId, offline.deviceId].sort());
+    for (const device of devices) {
+      assert.deepEqual(Object.keys(device).sort(), ['deviceId', 'deviceName', 'lastSeenAt', 'osType', 'revokedAt']);
+      assert.equal(device.revokedAt, null);
+    }
+
+    const revoke = `/auth/devices/${lost.deviceId}/revoke`;
+    assert.equal((await http(revoke, { password }, outsider.accessToken)).status, 404);
+    assert.equal((await http(revoke, { password: 'wrong' }, owner.accessToken)).status, 403);
+    assert.equal((await http(`/auth/devices/${owner.deviceId}/revoke`, { password }, owner.accessToken)).status, 409);
+    const backup = await http('/snapshots', randomEnvelope(), lost.accessToken);
+    assert.equal(backup.status, 201);
+    const { id } = await backup.json();
+
+    const watcher = socket(owner.accessToken);
+    await connect(watcher);
+    const joined = presence(watcher);
+    const laptop = socket(lost.accessToken);
+    await connect(laptop);
+    assert.deepEqual(deviceIds(await joined), [owner.deviceId, lost.deviceId].sort());
+    const closed = disconnected(laptop);
+    const left = presence(watcher);
+    const [revoked, refreshed] = await Promise.all([
+      http(revoke, { password }, owner.accessToken),
+      http('/auth/refresh', { deviceId: lost.deviceId, refreshToken: lost.refreshToken }),
+    ]);
+    assert.equal(revoked.status, 204);
+    await closed;
+    assert.deepEqual(deviceIds(await left), [owner.deviceId]);
+    if (refreshed.ok) {
+      const result = await refreshed.json() as Session;
+      assert.equal((await http(`/snapshots/${id}`, undefined, result.accessToken)).status, 401);
+      assert.equal((await http('/auth/refresh', { deviceId: lost.deviceId, refreshToken: result.refreshToken })).status, 401);
+    } else assert.equal(refreshed.status, 401);
+
+    assert.equal((await http('/snapshots', randomEnvelope(), lost.accessToken)).status, 401);
+    assert.equal((await http('/auth/login', { email, password, deviceId: lost.deviceId })).status, 401);
+    await assert.rejects(connect(socket(lost.accessToken)), { message: 'invalid_access_token' });
+    assert.equal((await http(`/snapshots/${id}`, undefined, owner.accessToken)).status, 200);
+    assert.ok((await list()).devices.find((device: OnlineDevice) => device.deviceId === lost.deviceId).revokedAt);
+    assert.equal((await db.query('SELECT 1 FROM workspace_sync.refresh_sessions WHERE device_id = $1', [lost.deviceId])).rows.length, 0);
+  });
+
+it('logs out the current session and leaves a later sign-in valid when logout is retried', { timeout: 20_000 }, async (test) => {
+  const { http, login, socket } = await fixture(test);
+  const email = 'logout-owner@example.com';
+  const session = await login(email, 'Desktop');
+  const client = socket(session.accessToken);
+  await connect(client);
+  const ended = disconnected(client);
+  const logout = { deviceId: session.deviceId, refreshToken: session.refreshToken };
+  assert.equal((await http('/auth/logout', logout)).status, 204);
+  await ended;
+  assert.equal((await http('/auth/refresh', logout)).status, 401);
+  assert.equal((await http('/snapshots', undefined, session.accessToken)).status, 401);
+  const loginAgain = await http('/auth/login', { email, password, deviceId: session.deviceId });
+  assert.equal(loginAgain.status, 200);
+  const replacement = await loginAgain.json() as Session;
+  assert.equal((await http('/auth/logout', logout)).status, 204);
+  assert.equal((await http('/snapshots', undefined, replacement.accessToken)).status, 200);
 });

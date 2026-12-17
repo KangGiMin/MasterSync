@@ -7,6 +7,7 @@ import type { DeviceIdentity } from './auth/tokens.js';
 import type { Repository } from './repository.js';
 
 const querySchema = z.strictObject({ before: z.uuidv4().optional() });
+const idSchema = z.object({ id: z.uuidv4() });
 
 export function registerSnapshotRoutes(
   app: FastifyInstance,
@@ -31,5 +32,16 @@ export function registerSnapshotRoutes(
     const parsed = querySchema.safeParse(request.query);
     if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' });
     return repository.snapshotHistory(request.identity!.userId, parsed.data.before);
+  });
+
+  app.get('/snapshots/history', { onRequest }, async (request) => ({
+    snapshots: await repository.snapshotNotices(request.identity!.userId),
+  }));
+
+  app.get('/snapshots/:id', { onRequest }, async (request, reply) => {
+    const params = idSchema.safeParse(request.params);
+    if (!params.success) return reply.code(400).send({ error: 'invalid_request' });
+    const snapshot = await repository.findSnapshot(request.identity!.userId, params.data.id);
+    return snapshot ?? reply.code(404).send({ error: 'snapshot_not_found' });
   });
 }

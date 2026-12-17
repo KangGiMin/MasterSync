@@ -15,12 +15,12 @@ export function bearerToken(authorization: string | undefined): string | undefin
   return /^Bearer ([\w.-]{1,4096})$/iu.exec(authorization ?? '')?.[1];
 }
 
-export function createAccessAuthenticator(repository: Pick<Repository, 'findDevice'>, tokens: TokenService) {
+export function createAccessAuthenticator(repository: Pick<Repository, 'findActiveDevice'>, tokens: TokenService) {
   return async (token: unknown): Promise<AccessSession | null> => {
     if (typeof token !== 'string' || !/^[\w.-]{1,4096}$/u.test(token)) return null;
     const identity = await tokens.verify(token, 'access');
     if (!identity) return null;
-    const device = await repository.findDevice(identity);
+    const device = await repository.findActiveDevice(identity);
     return device && identity.expiresAt > Date.now() ? { ...identity, ...device } : null;
   };
 }

@@ -14,13 +14,13 @@ function memoryStorage(): Storage {
   return { mode: 'In-Memory', repository: createMemoryRepository(), close: async () => {} };
 }
 
-export async function openStorage(url: string, allowInMemory = true): Promise<Storage> {
+export async function openStorage(url: string, allowInMemory = true, ca?: string): Promise<Storage> {
   if (isMemoryUrl(url)) {
     if (!allowInMemory) throw new Error('Production requires a PostgreSQL DATABASE_URL');
     return memoryStorage();
   }
 
-  const pool = createPool(url);
+  const pool = createPool(url, { allowPlaintextLoopback: allowInMemory, ca });
   pool.on('error', () => console.error('Idle database connection failed'));
   let client;
   try {

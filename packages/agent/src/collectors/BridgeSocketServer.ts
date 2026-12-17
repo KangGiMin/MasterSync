@@ -19,6 +19,10 @@ interface Peer {
   pending: Map<string, PendingRequest>;
 }
 
+export class BrowserProfilesAmbiguous extends Error {
+  constructor() { super('브라우저 확장이 여러 프로필에서 연결되어 있습니다. 사용할 프로필 하나만 연결해 주세요.'); }
+}
+
 export class BridgeSocketServer {
   private readonly key: Buffer;
   private readonly ready = new Set<Peer>();
@@ -60,7 +64,9 @@ export class BridgeSocketServer {
   }
 
   async request(message: BridgeRequest): Promise<BridgeReply | undefined> {
-    const peer = [...this.ready].reverse().find(({ socket }) => socket.readyState === WebSocket.OPEN);
+    const peers = [...this.ready].filter(({ socket }) => socket.readyState === WebSocket.OPEN);
+    if (peers.length > 1) throw new BrowserProfilesAmbiguous();
+    const [peer] = peers;
     if (!peer) return undefined;
     const json = JSON.stringify(message);
     if (Buffer.byteLength(json) > BROWSER_BRIDGE_MAX_FRAME) throw new Error('Browser bridge request exceeds its frame limit');

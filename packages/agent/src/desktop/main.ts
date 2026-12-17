@@ -2,12 +2,16 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, safeStorage, screen, Tray } from 'electron';
+import { z } from 'zod';
+import { deviceRevocationSchema } from 'shared/auth';
 import { BrowserBridge } from '../collectors/BrowserBridge.js';
 import { DesktopError, SyncAccount } from './account.js';
+import { BackupQueue } from './backup-queue.js';
 import { DesktopConfig, preferenceChangeSchema, settingsUpdateSchema, signInSchema } from './config.js';
+import { publishQueuedGitWip } from './git-backup.js';
 import { WorkspaceSync } from './sync.js';
 import { createTrayIcon } from './tray-icon.js';
-import type { ActionResult, DesktopState } from './api.js';
+import type { ActionResult, BackupHistoryResult, DesktopState, RegisteredDevicesResult } from './api.js';
 
 const WIDTH = 400;
 const HEIGHT = 580;
@@ -15,6 +19,13 @@ const renderer = fileURLToPath(new URL('../renderer/index.html', import.meta.url
 const rendererUrl = pathToFileURL(renderer).href;
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
 const shortcut = 'CommandOrControl+Shift+S';
+const restorePhases = {
+  completed: '복원 완료',
+  partial: '일부 복원 완료',
+  failed: '복원 실패',
+  empty: '복원할 항목 없음',
+  'layout-limited': 'URL 복원 · 창 구성 제한',
+};
 let popup: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let quitting = false;
@@ -57,7 +68,7 @@ async function start() {
   const state: DesktopState = {
     settings: config.view,
     connection: config.secret('refreshToken') ? 'connecting' : 'signed-out',
-    onlineDevices: [], operation: { kind: null, phase: '대기 중', progress: 0 }, logs: [],
+    onlineDevices: [], pendingBackups: 0, operation: { kind: null, phase: '대기 중', progress: 0 }, logs: [],
   };
   let serial = 0;
   let accountBusy = false;
@@ -74,11 +85,34 @@ async function start() {
   }
 
   const account = new SyncAccount(config, {
-    connection(status, devices) { state.connection = status; state.onlineDevices = devices; publish(); },
+    connection(status, devices) {
+      state.connection = status;
+      state.onlineDevices = devices;
+      updateBackupSession();
+      publish();
+    },
     available(notice) { state.latestAvailableAt = notice.createdAt; log('info', '다른 기기의 새 백업이 도착했습니다.'); },
     warning(message) { log('warning', message); },
   });
-  const sync = new WorkspaceSync(browser, account, {
+  const backups = new BackupQueue(path.join(app.getPath('userData'), 'backup-queue'), envelope => account.push(envelope), {
+    pending(count) { state.pendingBackups = count; publish(); },
+    uploaded({ createdAt }) {
+      state.latestBackupAt = createdAt;
+      log('success', '대기 중이던 백업을 서버에 저장했습니다.');
+    },
+    warning(message) { log('warning', message); },
+  }, job => publishQueuedGitWip(config.view.workspaceRoots, job));
+
+  function updateBackupSession() {
+    const { serverUrl, deviceId } = config.view;
+    const session = deviceId && config.secret('refreshToken') ? { serverUrl, deviceId } : undefined;
+    backups.setSession(session, state.connection === 'online');
+  }
+  updateBackupSession();
+
+  const sync = new WorkspaceSync(browser, {
+    enqueue: (envelope, git) => backups.enqueue(envelope, git), pull: (id) => account.pull(id),
+  }, {
     log,
     progress(phase, progress) { state.operation = { ...state.operation, phase, progress }; publish(); },
     saved(createdAt) { state.latestBackupAt = createdAt; publish(); },
@@ -88,7 +122,7 @@ async function start() {
     return { ok: false, message: error instanceof DesktopError ? error.message : fallback };
   }
 
-  async function perform(kind: 'push' | 'pull'): Promise<ActionResult> {
+  async function perform(kind: 'push' | 'pull', snapshotId?: string): Promise<ActionResult> {
     if (state.operation.kind || accountBusy) return { ok: false, message: '이미 진행 중인 작업이 있습니다.' };
     const settings = config.view;
     state.operation = { kind, phase: '준비 중', progress: 4 };
@@ -97,14 +131,21 @@ async function start() {
       const passphrase = config.secret('passphrase');
       if (!passphrase) throw new DesktopError('설정에서 마스터 패스프레이즈를 지정하세요.');
       if (!Object.values(settings.preferences).some(Boolean)) throw new DesktopError('동기화할 항목을 하나 이상 선택하세요.');
-      account.ensureOnline();
-      await sync[kind](settings, passphrase);
-      state.operation = { kind: null, phase: kind === 'push' ? '백업 완료' : '복원 처리 완료', progress: 100 };
+      if (kind === 'pull') {
+        const { status, progress, message } = await sync.pull(settings, passphrase, snapshotId);
+        state.operation = { kind: null, phase: restorePhases[status], progress };
+        return status === 'failed' ? { ok: false, message } : { ok: true };
+      }
+      backups.ensureSession();
+      await sync.push(settings, passphrase);
+      state.operation = { kind: null, phase: '로컬 백업 저장 완료', progress: 100 };
       return { ok: true };
     } catch (error) {
       const result = issue(error, kind === 'push' ? '현재 작업 환경을 백업하지 못했습니다.' : '작업 환경을 복원하지 못했습니다.');
       if (!result.ok) log('error', result.message);
-      state.operation = { ...state.operation, kind: null, phase: '작업 중단' };
+      state.operation = kind === 'pull'
+        ? { kind: null, phase: restorePhases.failed, progress: 0 }
+        : { ...state.operation, kind: null, phase: '작업 중단' };
       return result;
     } finally { publish(); }
   }
@@ -129,7 +170,18 @@ async function start() {
   on('get-state', () => state);
   on('hide', () => { popup?.hide(); });
   on('push', () => perform('push'));
-  on('pull', () => perform('pull'));
+  on('pull', (value): Promise<ActionResult> => {
+    const id = z.uuidv4().optional().safeParse(value);
+    return id.success ? perform('pull', id.data) : Promise.resolve({ ok: false, message: '올바른 백업을 선택하세요.' });
+  });
+  on('backup-history', async (): Promise<BackupHistoryResult> => {
+    try { return { ok: true, snapshots: await account.snapshotHistory() }; }
+    catch (error) { return { ok: false, message: error instanceof DesktopError ? error.message : '백업 기록을 불러오지 못했습니다.' }; }
+  });
+  on('retry-backups', (): ActionResult => {
+    try { backups.retry(); return { ok: true }; }
+    catch (error) { return issue(error, '백업을 다시 전송하지 못했습니다.'); }
+  });
   on('preference', async (value): Promise<ActionResult> => {
     try {
       const { key, enabled } = preferenceChangeSchema.parse(value);
@@ -167,6 +219,15 @@ async function start() {
     return accountAction(() => account.signIn(parsed.data));
   });
   on('sign-out', () => accountAction(() => account.signOut()));
+  on('registered-devices', async (): Promise<RegisteredDevicesResult> => {
+    try { return { ok: true, devices: await account.registeredDevices() }; }
+    catch (error) { return { ok: false, message: error instanceof DesktopError ? error.message : '등록 기기 목록을 불러오지 못했습니다.' }; }
+  });
+  on('revoke-device', (value): Promise<ActionResult> => {
+    const parsed = deviceRevocationSchema.safeParse(value);
+    if (!parsed.success) return Promise.resolve({ ok: false, message: '선택한 기기와 계정 비밀번호를 확인하세요.' });
+    return accountAction(() => account.revokeDevice(parsed.data));
+  });
   on('copy-bridge-token', (): ActionResult => {
     const token = config.secret('bridgeToken');
     if (!token) return { ok: false, message: '브라우저 연결 토큰을 사용할 수 없습니다.' };
@@ -205,7 +266,7 @@ async function start() {
   }
 
   for (const warning of new Set(config.warnings)) log('warning', warning);
-  app.once('will-quit', () => { account.close(); void browser.close().catch(() => undefined); });
+  app.once('will-quit', () => { backups.close(); account.close(); void browser.close().catch(() => undefined); });
   void browser.start().catch(() => log('warning', '브라우저 브릿지 포트를 열지 못했습니다. 기존 브릿지 실행 여부를 확인하세요.'));
   void account.resume().catch(() => log('warning', '저장된 로그인 상태를 복원하지 못했습니다.'));
   await popup.loadFile(renderer);

@@ -88,14 +88,17 @@ it('uses the same device authentication and encrypted snapshot APIs in memory', 
     return response.json<{ deviceId: string; accessToken: string; refreshToken: string }>();
   }
 
-  const writer = await login(email);
+  let writer = await login(email);
   const reader = await login(email, { ...device, deviceName: 'Laptop', osType: 'darwin' });
   const other = await login(outsider);
   assert.equal((await request('/auth/login', { email: outsider, password, deviceId: writer.deviceId })).statusCode, 401);
   const refresh = { deviceId: writer.deviceId, refreshToken: writer.refreshToken };
   const rotated = await Promise.all([request('/auth/refresh', refresh), request('/auth/refresh', refresh)]);
   assert.deepEqual(rotated.map(({ statusCode }) => statusCode).sort(), [200, 401]);
-  assert.equal((await request('/auth/login', { email, password, deviceId: writer.deviceId })).statusCode, 200);
+  const replacement = await request('/auth/login', { email, password, deviceId: writer.deviceId });
+  assert.equal(replacement.statusCode, 200);
+  assert.equal((await request('/snapshots', undefined, writer.accessToken)).statusCode, 401);
+  writer = replacement.json();
 
   const readerSocket: Socket<SyncServerEvents, SyncClientEvents> = io(origin + SYNC_NAMESPACE, {
     auth: { token: reader.accessToken }, transports: ['websocket'], reconnection: false, autoConnect: false,
@@ -134,4 +137,13 @@ it('uses the same device authentication and encrypted snapshot APIs in memory', 
   assert.ok(newest.ok && newest.data);
   assert.deepEqual(newest.data, retained[0]);
   assert.deepEqual((await request('/snapshots', undefined, other.accessToken)).json(), { snapshots: [], nextCursor: null });
+
+  const revoked = once(readerSocket, 'disconnect');
+  assert.equal((await request(`/auth/devices/${reader.deviceId}/revoke`, { password }, writer.accessToken)).statusCode, 204);
+  assert.equal((await revoked)[0], 'io server disconnect');
+  assert.equal((await request('/auth/refresh', { deviceId: reader.deviceId, refreshToken: reader.refreshToken })).statusCode, 401);
+  assert.equal((await request('/snapshots', undefined, reader.accessToken)).statusCode, 401);
+  assert.equal((await request('/snapshots', undefined, writer.accessToken)).json<History>().snapshots.length, 10);
+  assert.equal((await request('/auth/logout', { deviceId: writer.deviceId, refreshToken: writer.refreshToken })).statusCode, 204);
+  assert.equal((await request('/snapshots', undefined, writer.accessToken)).statusCode, 401);
 });

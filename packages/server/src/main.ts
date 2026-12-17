@@ -4,7 +4,7 @@ import { openStorage } from './storage.js';
 
 async function main() {
   const env = readEnv();
-  const storage = await openStorage(env.DATABASE_URL, process.env.NODE_ENV !== 'production');
+  const storage = await openStorage(env.DATABASE_URL, process.env.NODE_ENV !== 'production', env.DATABASE_SSL_CA);
   const app = createApp(storage.repository, env.JWT_SECRET, true);
   app.addHook('onClose', () => storage.close());
   try {

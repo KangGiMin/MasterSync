@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { it, type TestContext } from 'node:test';
 import { GitSyncManager } from 'agent/git';
-import type { WorkspaceSnapshot } from 'shared';
+import type { EncryptedWorkspaceSnapshot, WorkspaceSnapshot } from 'shared';
 import { decryptWorkspaceSnapshot, encryptWorkspaceSnapshot } from 'shared/crypto';
 import { runCommand } from '../dist/adapters/TaskQueue.js';
+import { BackupQueue } from '../dist/desktop/backup-queue.js';
+import { publishQueuedGitWip } from '../dist/desktop/git-backup.js';
+import { WorkspaceSync } from '../dist/desktop/sync.js';
 
 function git(cwd: string, ...args: string[]): Promise<string> {
   return runCommand({ file: 'git', cwd, args, env: { GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' } });
@@ -102,6 +106,81 @@ it('retains local WIP when publishing is disabled or origin cannot be used', asy
   assert.deepEqual(warnings, ['wip-push-failed']);
   assert.equal((await git(source, 'show', `${retained.wipBranchName}:scratch.txt`)).trim(), 'draft');
 });
+
+it('queues the workspace before pushing WIP and retries the same backup after failures and restart',
+  { timeout: 30_000 }, async (test) => {
+    const { directory, source, remote } = await repositories(test);
+    const workspaceRoots = { WORK: source };
+    const settings = { deviceName: 'desktop', serverUrl: 'https://sync.example.test', workspaceRoots, passphraseConfigured: true,
+      preferences: { tabs: false, terminals: false, editors: false, gitWip: true } };
+    const session = { serverUrl: settings.serverUrl, deviceId: randomUUID() };
+    const notice = { id: randomUUID(), sourceDeviceId: session.deviceId, createdAt: new Date().toISOString() };
+    const passphrase = 'workspace queue test';
+    const backupDirectory = path.join(directory, 'backups');
+    const pendingGit = Promise.withResolvers<void>();
+    const pendingSnapshot = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    const uploads: EncryptedWorkspaceSnapshot[] = [];
+    const publish = (job: Parameters<typeof publishQueuedGitWip>[1]) => publishQueuedGitWip(workspaceRoots, job);
+    const first = new BackupQueue(backupDirectory, async (envelope) => {
+      uploads.push(envelope);
+      throw new Error('Acknowledgment lost');
+    }, { pending() {}, uploaded() {}, warning(message) {
+      if (message.includes('Git WIP')) pendingGit.resolve();
+      if (message.includes('백업 전송 확인')) pendingSnapshot.resolve();
+    } }, publish);
+    const second = new BackupQueue(backupDirectory, async (envelope) => {
+      uploads.push(envelope);
+      return notice;
+    }, { pending() {}, uploaded() { finished.resolve(); }, warning() {} }, publish);
+    test.after(() => { first.close(); second.close(); });
+
+    function sync(enqueue: BackupQueue['enqueue']) {
+      return new WorkspaceSync({ setPathNormalizer() {}, async collectTabs() { assert.fail('Unexpected tabs capture'); },
+        async restoreTabs() { assert.fail('Unexpected tabs restore'); } },
+      { enqueue, async pull() { assert.fail('Unexpected download'); } },
+      { log() {}, progress() {}, saved() {} }, () => ({
+        capture: { async capture() { return { snapshot: { terminals: [], editors: [] }, issues: [] }; } },
+        get restore(): never { assert.fail('Unexpected development restore'); },
+      }));
+    }
+
+    const draft = path.join(source, 'draft.txt');
+    await writeFile(draft, 'captured contents\n');
+    await assert.rejects(sync(async () => { throw new Error('Queue write failed'); }).push(settings, passphrase), /Queue write failed/u);
+    assert.equal(await git(remote, 'for-each-ref', '--format=%(refname)', 'refs/heads/wip'), '');
+
+    first.setSession(session, false);
+    await sync((envelope, jobs) => first.enqueue(envelope, jobs)).push(settings, passphrase);
+    assert.equal(await git(remote, 'for-each-ref', '--format=%(refname)', 'refs/heads/wip'), '');
+    assert.deepEqual(uploads, []);
+    await writeFile(draft, 'new local edit after capture\n');
+
+    await git(source, 'remote', 'set-url', '--push', 'origin', path.join(directory, 'different.git'));
+    first.setSession(session, true);
+    await pendingGit.promise;
+    assert.deepEqual(uploads, []);
+    assert.equal(await git(remote, 'for-each-ref', '--format=%(refname)', 'refs/heads/wip'), '');
+
+    await git(source, 'config', '--unset', 'remote.origin.pushurl');
+    first.retry();
+    await pendingSnapshot.promise;
+    first.close();
+    const workspace = await decryptWorkspaceSnapshot(uploads[0], passphrase);
+    assert.ok('git' in workspace && workspace.git?.length === 1);
+    const [{ metadata }] = workspace.git;
+    assert.ok(metadata.wipPushed && metadata.wipBranchName);
+    const ref = `refs/heads/${metadata.wipBranchName}`;
+    assert.equal((await git(remote, 'for-each-ref', '--format=%(refname)', 'refs/heads/wip')).trim(), ref);
+    assert.equal((await git(remote, 'rev-parse', ref)).trim(), metadata.wipCommitHash);
+    assert.equal(await git(remote, 'show', `${ref}:draft.txt`), 'captured contents\n');
+    assert.equal(await readFile(draft, 'utf8'), 'new local edit after capture\n');
+
+    second.setSession(session, true);
+    await finished.promise;
+    assert.deepEqual(uploads, [uploads[0], uploads[0]]);
+    assert.equal((await git(remote, 'for-each-ref', '--format=%(refname)', 'refs/heads/wip')).trim(), ref);
+  });
 
 it('checks local changes before fetch and rechecks for changes made during fetch', async (test) => {
   const { source, target } = await repositories(test);

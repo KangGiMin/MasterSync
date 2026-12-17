@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   lstat,
@@ -18,6 +18,7 @@ import {
   portableGitRepoUrl,
   type GitSnapshotMetadata,
 } from "shared";
+import { z } from "zod";
 import { runCommand, type CommandRunner } from "../adapters/TaskQueue.js";
 
 export type { GitSnapshotMetadata } from "shared";
@@ -47,6 +48,23 @@ interface GitSyncOptions {
 }
 
 type Remote = { key: string; url: string | null };
+
+export const gitWipPublicationSchema = z.strictObject({
+  branchName: z.string().regex(/^wip\/sync-[a-zA-Z0-9_-]+-\d+$/u).max(160),
+  commitHash: gitObjectIdSchema,
+  repositoryFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
+});
+
+export type GitWipPublication = z.infer<typeof gitWipPublicationSchema>;
+
+interface StagedGitSnapshot {
+  metadata: GitSnapshotMetadata;
+  publication?: GitWipPublication;
+}
+
+function repositoryFingerprint(worktree: string, origin: Remote): string {
+  return createHash("sha256").update(JSON.stringify([worktree, origin.url ?? origin.key])).digest("hex");
+}
 
 const gitEnvKeys = new Set([
   "GIT_DIR",
@@ -180,64 +198,85 @@ export class GitSyncManager extends EventEmitter<{
 
   prepareGitSnapshot(localPath: string): Promise<GitSnapshotMetadata | null> {
     return this.serialize(async () => {
-      const root = await this.worktree(localPath);
-      if (!root) return null;
-      const initial = await this.state(root);
-      const origin = await this.origin(root);
-      const metadata: GitSnapshotMetadata = {
-        repoUrl: origin?.url ?? null,
-        branchName: initial.branchName,
-        commitHash: initial.commitHash,
-        hasUncommittedChanges: initial.status !== "",
-        wipBranchName: null,
-      };
-      if (!metadata.hasUncommittedChanges) return metadata;
-      if (
-        (await this.inProgress(root)) ||
-        hasUnsupportedChanges(initial.status)
-      ) {
-        this.emit("git-sync-warning", {
-          reason: "unsupported-changes",
-          message:
-            "진행 중인 Git 작업 또는 하위 저장소의 변경을 먼저 정리해 주세요.",
-        });
-        return metadata;
-      }
-
-      const wipCommitHash = await this.createWip(root, initial);
-      if (!wipCommitHash) {
-        this.emit("git-sync-warning", {
-          reason: "worktree-changed",
-          message: "캡처 중 Git 상태가 바뀌어 WIP 생성을 중단했습니다.",
-        });
-        return metadata;
-      }
-      GitSyncManager.lastTimestamp = Math.max(
-        Date.now(),
-        GitSyncManager.lastTimestamp + 1,
-      );
-      const wipBranchName = `wip/sync-${this.device}-${GitSyncManager.lastTimestamp}`;
-      const ref = `refs/heads/${wipBranchName}`;
-      await this.git(root, [
-        "update-ref",
-        "--no-deref",
-        ref,
-        wipCommitHash,
-        "",
-      ]);
-
-      const wipPushed =
-        this.options.autoPushWip === true &&
-        (await this.publish(root, origin, ref, wipCommitHash));
-      if (this.options.autoPushWip && !wipPushed) {
+      const staged = await this.stage(localPath);
+      if (!staged) return null;
+      const { metadata, publication } = staged;
+      if (!this.options.autoPushWip || !metadata.wipBranchName) return metadata;
+      const wipPushed = publication !== undefined && await this.publishStaged(localPath, publication);
+      if (!wipPushed) {
         this.emit("git-sync-warning", {
           reason: "wip-push-failed",
           message:
             "origin에 WIP를 푸시하지 못해 로컬 WIP 브랜치를 보관했습니다.",
         });
       }
-      return { ...metadata, wipBranchName, wipCommitHash, wipPushed };
+      return { ...metadata, wipPushed };
     });
+  }
+
+  stageGitSnapshot(localPath: string): Promise<StagedGitSnapshot | null> {
+    return this.serialize(() => this.stage(localPath));
+  }
+
+  publishGitSnapshot(localPath: string, publication: GitWipPublication): Promise<boolean> {
+    return this.serialize(() => this.publishStaged(localPath, publication));
+  }
+
+  private async stage(localPath: string): Promise<StagedGitSnapshot | null> {
+    const root = await this.worktree(localPath);
+    if (!root) return null;
+    const initial = await this.state(root);
+    const origin = await this.origin(root);
+    const metadata: GitSnapshotMetadata = {
+      repoUrl: origin?.url ?? null,
+      branchName: initial.branchName,
+      commitHash: initial.commitHash,
+      hasUncommittedChanges: initial.status !== "",
+      wipBranchName: null,
+    };
+    if (!metadata.hasUncommittedChanges) return { metadata };
+    if ((await this.inProgress(root)) || hasUnsupportedChanges(initial.status)) {
+      this.emit("git-sync-warning", {
+        reason: "unsupported-changes",
+        message: "진행 중인 Git 작업 또는 하위 저장소의 변경을 먼저 정리해 주세요.",
+      });
+      return { metadata };
+    }
+
+    const wipCommitHash = await this.createWip(root, initial);
+    if (!wipCommitHash) {
+      this.emit("git-sync-warning", {
+        reason: "worktree-changed",
+        message: "캡처 중 Git 상태가 바뀌어 WIP 생성을 중단했습니다.",
+      });
+      return { metadata };
+    }
+    GitSyncManager.lastTimestamp = Math.max(Date.now(), GitSyncManager.lastTimestamp + 1);
+    const wipBranchName = `wip/sync-${this.device}-${GitSyncManager.lastTimestamp}`;
+    await this.git(root, ["update-ref", "--no-deref", `refs/heads/${wipBranchName}`, wipCommitHash, ""]);
+
+    return {
+      metadata: { ...metadata, wipBranchName, wipCommitHash, wipPushed: false },
+      publication: origin ? {
+        branchName: wipBranchName,
+        commitHash: wipCommitHash,
+        repositoryFingerprint: repositoryFingerprint(root, origin),
+      } : undefined,
+    };
+  }
+
+  private async publishStaged(localPath: string, publication: GitWipPublication): Promise<boolean> {
+    const parsed = gitWipPublicationSchema.safeParse(publication);
+    if (!parsed.success) return false;
+    const { branchName, commitHash, repositoryFingerprint: expected } = parsed.data;
+    const [result] = await Promise.allSettled([(async () => {
+      const root = await this.worktree(localPath);
+      if (!root) return false;
+      const origin = await this.origin(root);
+      return origin !== null && repositoryFingerprint(root, origin) === expected &&
+        await this.publish(root, origin, `refs/heads/${branchName}`, commitHash);
+    })()]);
+    return result.status === "fulfilled" && result.value;
   }
 
   restoreGitState(
@@ -550,46 +589,24 @@ export class GitSyncManager extends EventEmitter<{
 
   private async publish(
     root: string,
-    origin: Remote | null,
+    origin: Remote,
     ref: string,
     commit: string,
   ): Promise<boolean> {
-    if (!origin) return false;
-    const [pushed] = await Promise.allSettled([
-      (async () => {
-        const urls = line(
-          await this.git(root, [
-            "remote",
-            "get-url",
-            "--push",
-            "--all",
-            "origin",
-          ]),
-        ).split(/\r?\n/u);
-        if (
-          urls.length !== 1 ||
-          identifyRemote(urls[0], root)?.key !== origin.key
-        )
-          return false;
-        await this.git(
-          root,
-          [
-            "-c",
-            "remote.origin.mirror=false",
-            "push",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-            `--force-with-lease=${ref}:`,
-            "origin",
-            `${commit}:${ref}`,
-          ],
-          undefined,
-          120_000,
-        );
-        return true;
-      })(),
-    ]);
-    return pushed.status === "fulfilled" && pushed.value;
+    const urls = line(await this.git(root, ["remote", "get-url", "--push", "--all", "origin"])).split(/\r?\n/u);
+    if (urls.length !== 1 || identifyRemote(urls[0], root)?.key !== origin.key) return false;
+
+    // An earlier push may have reached origin before its acknowledgment was lost.
+    const existing = await optional(this.git(root, ["ls-remote", "--exit-code", "--refs", "origin", ref], undefined, 120_000), 2);
+    const expected = `${commit}\t${ref}`;
+    if (existing !== null) return line(existing) === expected;
+
+    await this.git(root, [
+      "-c", "remote.origin.mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no",
+      `--force-with-lease=${ref}:`, "origin", `${commit}:${ref}`,
+    ], undefined, 120_000);
+    const confirmed = await this.git(root, ["ls-remote", "--exit-code", "--refs", "origin", ref], undefined, 120_000);
+    return line(confirmed) === expected;
   }
 
   private async fetch(root: string, revision: string): Promise<string | null> {

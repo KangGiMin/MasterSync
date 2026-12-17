@@ -53,12 +53,12 @@ export function createApp(storage: Repository | Database, jwtSecret: string, log
     }
   });
 
+  const { announce, revalidateDevice } = attachRealtime(app, repository, authenticate);
   app.register(async (auth) => {
     await auth.register(rateLimit, { max: 20, timeWindow: 60_000, enableDraftSpec: true });
-    registerAuthRoutes(auth, repository, tokens);
+    registerAuthRoutes(auth, repository, tokens, authenticate, revalidateDevice);
   }, { prefix: '/auth' });
 
-  const { announce } = attachRealtime(app, repository, authenticate);
   registerSnapshotRoutes(app, repository, authenticate, announce);
   return app;
 }

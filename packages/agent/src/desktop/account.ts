@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { io, type Socket } from 'socket.io-client';
 import { encryptedSnapshotSchema, osTypeSchema, type EncryptedWorkspaceSnapshot } from 'shared';
-import type { AuthValidationError, RegistrationRequest } from 'shared/auth';
+import { registeredDeviceSchema, type AuthValidationError, type DeviceRevocation, type RegistrationRequest } from 'shared/auth';
 import { SYNC_NAMESPACE, type OnlineDevice, type SnapshotNotice, type SyncClientEvents, type SyncServerEvents } from 'shared/realtime';
 import { z } from 'zod';
 import type { ConnectionStatus, SignInInput } from './api.js';
@@ -16,11 +16,13 @@ const authValidationErrorSchema = z.object({
 }) satisfies z.ZodType<AuthValidationError>;
 const presenceSchema = z.array(z.object({ deviceId: z.uuidv4(), deviceName: z.string(), osType: osTypeSchema }));
 const noticeSchema = z.object({ id: z.uuidv4(), sourceDeviceId: z.uuidv4(), createdAt: z.iso.datetime() });
+const snapshotSchema = encryptedSnapshotSchema.extend(noticeSchema.shape);
 
 export class DesktopError extends Error {}
+export class SnapshotRejected extends DesktopError {}
 
 class AuthError extends DesktopError {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly code?: string) { super(message); }
 }
 
 interface AccountEvents {
@@ -42,17 +44,24 @@ async function post(serverUrl: string, endpoint: string, body: unknown) {
       const detail = authValidationErrorSchema.safeParse(await response.json().catch(() => undefined));
       if (detail.success) throw new AuthError(400, detail.data.message);
     }
+    if (response.status === 401) {
+      const detail = z.object({ error: z.string() }).safeParse(await response.json().catch(() => undefined));
+      if (detail.success && detail.data.error === 'device_unavailable') {
+        throw new AuthError(401, '이 기기로 로그인할 수 없습니다.', detail.data.error);
+      }
+    }
     const messages: Record<number, string> = {
       400: '계정 입력값을 확인하세요.', 401: '로그인 정보 또는 등록 기기를 확인하세요.',
       409: '이미 등록된 이메일입니다. 로그인하세요.', 429: '잠시 후 다시 시도하세요.',
     };
     throw new AuthError(response.status, messages[response.status] ?? '서버가 계정 요청을 처리하지 못했습니다.');
   }
-  return response.json();
+  return response.status === 204 ? undefined : response.json();
 }
 
 export class SyncAccount {
   private socket?: Socket<SyncServerEvents, SyncClientEvents>;
+  private accessToken?: string;
   private timer?: ReturnType<typeof setTimeout>;
   private tail = Promise.resolve();
   private closed = false;
@@ -76,13 +85,17 @@ export class SyncAccount {
         await post(input.serverUrl, '/auth/register', registration);
       }
 
-      const device = existingDevice ? undefined : {
-        ...deviceInfo,
-        publicKey: generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }),
-      };
-      const issued = credentialsSchema.parse(await post(input.serverUrl, '/auth/login', {
-        ...auth, ...(existingDevice ? { deviceId: existingDevice } : { device }),
-      }));
+      const registerDevice = () => post(input.serverUrl, '/auth/login', {
+        ...auth, device: { ...deviceInfo, publicKey: generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }) },
+      });
+      // Only explicit password login can enroll a new device after the previous ID is revoked.
+      const credentials = existingDevice
+        ? await post(input.serverUrl, '/auth/login', { ...auth, deviceId: existingDevice }).catch((error) => {
+          if (error instanceof AuthError && error.code === 'device_unavailable') return registerDevice();
+          throw error;
+        })
+        : await registerDevice();
+      const issued = credentialsSchema.parse(credentials);
       await this.persistSession({ serverUrl: input.serverUrl, email: input.email, deviceId: issued.deviceId, deviceName }, issued.refreshToken);
       this.connect(issued.accessToken, issued.accessExpiresIn);
     });
@@ -90,9 +103,30 @@ export class SyncAccount {
 
   signOut(): Promise<void> {
     return this.queue(async () => {
+      const { serverUrl, deviceId } = this.config.view;
+      const refreshToken = this.config.secret('refreshToken');
       await this.config.update({}, { refreshToken: null });
       this.disconnect();
       this.events.connection('signed-out', []);
+      if (deviceId && refreshToken) {
+        try { await post(serverUrl, '/auth/logout', { deviceId, refreshToken }); }
+        catch { throw new DesktopError('이 기기에서는 로그아웃했지만 서버 세션 폐기를 확인하지 못했습니다. 연결된 다른 기기의 설정에서 이 기기의 접속을 해제하세요.'); }
+      }
+    });
+  }
+
+  async registeredDevices() {
+    const response = await this.authenticatedRequest('/auth/devices');
+    if (!response.ok) throw new DesktopError('등록 기기 목록을 불러오지 못했습니다. 연결과 로그인 상태를 확인하세요.');
+    return z.object({ devices: z.array(registeredDeviceSchema) }).parse(await response.json()).devices;
+  }
+
+  async revokeDevice({ deviceId, password }: DeviceRevocation) {
+    return this.queue(async () => {
+      const response = await this.authenticatedRequest(`/auth/devices/${encodeURIComponent(deviceId)}/revoke`, { password });
+      if (response.status === 403) throw new DesktopError('계정 비밀번호를 확인하세요.');
+      if (response.status === 429) throw new DesktopError('요청이 많습니다. 잠시 후 다시 시도하세요.');
+      if (!response.ok) throw new DesktopError('기기 접속을 해제하지 못했습니다. 연결과 로그인 상태를 확인하세요.');
     });
   }
 
@@ -106,11 +140,27 @@ export class SyncAccount {
     const result = await socket.timeout(12_000).emitWithAck('snapshot:push', envelope).catch(() => {
       throw new DesktopError('백업 저장 응답을 받지 못했습니다. 연결을 확인하세요.');
     });
-    if (!result?.ok) throw new DesktopError('서버가 백업을 저장하지 못했습니다.');
+    if (!result?.ok) {
+      if (result?.error === 'invalid_snapshot_envelope' || result?.error === 'invalid_request') {
+        throw new SnapshotRejected('서버가 대기 중인 백업을 거부했습니다. 대기열에 보관했습니다.');
+      }
+      throw new DesktopError('서버가 백업을 저장하지 못했습니다.');
+    }
     return noticeSchema.parse(result.data);
   }
 
-  async pull(): Promise<{ envelope: EncryptedWorkspaceSnapshot; createdAt: string } | null> {
+  async snapshotHistory(): Promise<SnapshotNotice[]> {
+    const result = await this.getSnapshots('/snapshots/history');
+    return z.object({ snapshots: z.array(noticeSchema).max(20) }).parse(result).snapshots;
+  }
+
+  async pull(snapshotId?: string): Promise<{ envelope: EncryptedWorkspaceSnapshot; createdAt: string } | null> {
+    if (snapshotId !== undefined) {
+      const data = await this.getSnapshots(`/snapshots/${encodeURIComponent(snapshotId)}`);
+      if (data === null) return null;
+      const { encryptedPayload, iv, authTag, createdAt } = snapshotSchema.parse(data);
+      return { envelope: { encryptedPayload, iv, authTag }, createdAt };
+    }
     const result = await this.ensureOnline().timeout(12_000).emitWithAck('snapshot:pull_latest').catch(() => {
       throw new DesktopError('최근 백업 응답을 받지 못했습니다. 연결을 확인하세요.');
     });
@@ -123,6 +173,24 @@ export class SyncAccount {
   close() {
     this.closed = true;
     this.disconnect();
+  }
+
+  private async getSnapshots(endpoint: string): Promise<unknown> {
+    this.ensureOnline();
+    const response = await this.authenticatedRequest(endpoint);
+    if (response.status === 404) return null;
+    if (!response.ok) throw new DesktopError('서버에서 백업을 불러오지 못했습니다.');
+    return response.json();
+  }
+
+  private async authenticatedRequest(endpoint: string, body?: object): Promise<Response> {
+    const token = this.accessToken;
+    if (!token) throw new DesktopError('서버에 다시 로그인하세요.');
+    return fetch(new URL(endpoint, this.config.view.serverUrl), {
+      method: body ? 'POST' : 'GET',
+      headers: { Authorization: `Bearer ${token}`, ...(body && { 'Content-Type': 'application/json' }) },
+      body: body && JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(12_000),
+    }).catch(() => { throw new DesktopError('서버에 연결할 수 없습니다. 연결 상태를 확인하세요.'); });
   }
 
   private queue(operation: () => Promise<void>) {
@@ -153,6 +221,7 @@ export class SyncAccount {
         this.disconnect();
         await this.config.update({}, { refreshToken: null });
         this.events.connection('signed-out', []);
+        this.events.warning('로그인 세션이 만료되었거나 폐기되었습니다. 다시 로그인하세요.');
         return;
       }
       if (!this.socket?.connected) this.events.connection('offline', []);
@@ -167,6 +236,7 @@ export class SyncAccount {
       auth: { token: accessToken }, autoConnect: false, forceNew: true, timeout: 8000,
     });
     this.socket = client;
+    this.accessToken = accessToken;
     this.events.connection('connecting', []);
     client.on('connect', () => this.events.connection('online', []));
     client.on('connect_error', (error) => {
@@ -200,5 +270,6 @@ export class SyncAccount {
     this.socket?.removeAllListeners();
     this.socket?.disconnect();
     this.socket = undefined;
+    this.accessToken = undefined;
   }
 }

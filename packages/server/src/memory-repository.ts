@@ -1,6 +1,6 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { SnapshotNotice, StoredSnapshot } from 'shared/realtime';
-import type { DeviceIdentity } from './auth/tokens.js';
+import type { DeviceIdentity, SessionIdentity } from './auth/tokens.js';
 import { RETAINED_SNAPSHOTS, SNAPSHOT_PAGE_SIZE, type DeviceRegistration, type RefreshSession, type Repository } from './repository.js';
 
 interface User {
@@ -12,7 +12,8 @@ interface User {
 interface Device extends DeviceRegistration {
   userId: string;
   lastSeenAt: Date;
-  session: RefreshSession;
+  revokedAt?: Date;
+  session?: RefreshSession & { sessionId: string };
 }
 
 function snapshotNotice({ id, sourceDeviceId, createdAt }: StoredSnapshot): SnapshotNotice {
@@ -28,6 +29,13 @@ export function createMemoryRepository(): Repository {
   function findOwnedDevice({ userId, deviceId }: DeviceIdentity) {
     const device = devices.get(deviceId);
     return device?.userId === userId.toLowerCase() ? device : undefined;
+  }
+
+  function findActiveDevice(identity: SessionIdentity) {
+    const device = findOwnedDevice(identity);
+    const session = device?.session;
+    return session && session.sessionId === identity.sessionId && session.expiresAt.getTime() > Date.now() && !device.revokedAt
+      ? device : undefined;
   }
 
   // Each write completes synchronously before yielding, so checks and mutations are atomic in this process.
@@ -48,37 +56,60 @@ export function createMemoryRepository(): Repository {
       return user ? { id, passwordHash: user.passwordHash } : null;
     },
 
+    async findPasswordHash(userId) { return users.get(userId)?.passwordHash; },
+
+    async listDevices(userId) {
+      return [...devices.entries()].filter(([, device]) => device.userId === userId)
+        .sort(([idA, a], [idB, b]) => b.lastSeenAt.getTime() - a.lastSeenAt.getTime() || idA.localeCompare(idB))
+        .map(([deviceId, { deviceName, osType, lastSeenAt, revokedAt }]) => ({
+          deviceId, deviceName, osType, lastSeenAt: lastSeenAt.toISOString(), revokedAt: revokedAt?.toISOString() ?? null,
+        }));
+    },
+
     async startSession(identity, session, registration) {
-      const { deviceId } = identity;
+      const { deviceId, sessionId } = identity;
       const userId = identity.userId.toLowerCase();
       if (registration) {
         if (!users.has(userId) || devices.has(deviceId)) return false;
-        devices.set(deviceId, { ...registration, userId, lastSeenAt: new Date(), session });
+        devices.set(deviceId, { ...registration, userId, lastSeenAt: new Date(), session: { ...session, sessionId } });
       } else {
         const device = findOwnedDevice(identity);
-        if (!device) return false;
+        if (!device || device.revokedAt) return false;
         device.lastSeenAt = new Date();
-        device.session = session;
+        device.session = { ...session, sessionId };
       }
       return true;
     },
 
     async rotateSession(identity, previousHash, session) {
-      const device = findOwnedDevice(identity);
-      const now = new Date();
-      if (!device || device.session.expiresAt <= now || !timingSafeEqual(device.session.tokenHash, previousHash)) return false;
-      device.lastSeenAt = now;
-      device.session = session;
+      const device = findActiveDevice(identity);
+      if (!device?.session || !timingSafeEqual(device.session.tokenHash, previousHash)) return false;
+      device.lastSeenAt = new Date();
+      device.session = { ...session, sessionId: identity.sessionId };
       return true;
     },
 
-    async findDevice(identity) {
+    async endSession(identity) {
       const device = findOwnedDevice(identity);
+      if (device?.session?.sessionId === identity.sessionId) delete device.session;
+    },
+
+    async revokeDevice(actor, deviceId) {
+      if (!findActiveDevice(actor)) return 'invalid_session';
+      const device = findOwnedDevice({ userId: actor.userId, deviceId });
+      if (!device) return 'not_found';
+      device.revokedAt ??= new Date();
+      delete device.session;
+      return 'revoked';
+    },
+
+    async findActiveDevice(identity) {
+      const device = findActiveDevice(identity);
       return device ? { deviceId: identity.deviceId, deviceName: device.deviceName, osType: device.osType } : null;
     },
 
     async saveSnapshot(identity, envelope) {
-      if (!findOwnedDevice(identity)) return null;
+      if (!findActiveDevice(identity)) return null;
       const userId = identity.userId.toLowerCase();
       const retained = snapshotsByUser.get(userId) ?? [];
       const previous = retained.find((snapshot) => snapshot.sourceDeviceId === identity.deviceId &&
@@ -93,9 +124,18 @@ export function createMemoryRepository(): Repository {
     },
 
     async latestSnapshot(identity) {
-      if (!findOwnedDevice(identity)) return null;
+      if (!findActiveDevice(identity)) return null;
       const latest = snapshotsByUser.get(identity.userId.toLowerCase())?.[0];
       return latest ? { ...latest } : null;
+    },
+
+    async snapshotNotices(userId) {
+      return (snapshotsByUser.get(userId.toLowerCase()) ?? []).map(snapshotNotice);
+    },
+
+    async findSnapshot(userId, snapshotId) {
+      const snapshot = snapshotsByUser.get(userId.toLowerCase())?.find(({ id }) => id === snapshotId.toLowerCase());
+      return snapshot ? { ...snapshot } : null;
     },
 
     async snapshotHistory(userId, before) {

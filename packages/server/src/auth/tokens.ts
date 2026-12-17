@@ -9,7 +9,7 @@ const REFRESH_SECONDS = 30 * 24 * 60 * 60;
 
 export const deviceIdSchema = z.uuidv4().toLowerCase();
 const claimsSchema = z.object({
-  sub: z.uuidv4(), device_id: deviceIdSchema, jti: z.uuidv4(), exp: z.int().positive(), iat: z.int().positive(),
+  sub: z.uuidv4(), device_id: deviceIdSchema, sid: z.uuidv4(), jti: z.uuidv4(), exp: z.int().positive(), iat: z.int().positive(),
 });
 
 export interface DeviceIdentity {
@@ -17,7 +17,11 @@ export interface DeviceIdentity {
   deviceId: string;
 }
 
-export interface TokenIdentity extends DeviceIdentity {
+export interface SessionIdentity extends DeviceIdentity {
+  sessionId: string;
+}
+
+export interface TokenIdentity extends SessionIdentity {
   expiresAt: number;
 }
 
@@ -30,8 +34,8 @@ export function hashRefreshToken(token: string): Buffer {
 export function createTokenService(secret: string) {
   const key = new TextEncoder().encode(secret);
 
-  function sign(identity: DeviceIdentity, kind: TokenKind, issuedAt: number, expiresAt: number) {
-    return new SignJWT({ device_id: identity.deviceId })
+  function sign(identity: SessionIdentity, kind: TokenKind, issuedAt: number, expiresAt: number) {
+    return new SignJWT({ device_id: identity.deviceId, sid: identity.sessionId })
       .setProtectedHeader({ alg: ALGORITHM, typ: `workspace-${kind}+jwt` })
       .setIssuer(ISSUER)
       .setAudience(`${ISSUER}:${kind}`)
@@ -43,7 +47,7 @@ export function createTokenService(secret: string) {
   }
 
   return {
-    async issue(identity: DeviceIdentity) {
+    async issue(identity: SessionIdentity) {
       const issuedAt = Math.floor(Date.now() / 1000);
       const refreshExpiration = issuedAt + REFRESH_SECONDS;
       const [accessToken, refreshToken] = await Promise.all([
@@ -71,13 +75,13 @@ export function createTokenService(secret: string) {
           issuer: ISSUER,
           audience: `${ISSUER}:${kind}`,
           typ: `workspace-${kind}+jwt`,
-          requiredClaims: ['exp', 'iat', 'sub', 'jti', 'device_id'],
+          requiredClaims: ['exp', 'iat', 'sub', 'jti', 'device_id', 'sid'],
           maxTokenAge,
         });
         const claims = claimsSchema.safeParse(payload);
         if (!claims.success) return null;
-        const { sub, device_id, exp, iat } = claims.data;
-        return { userId: sub, deviceId: device_id, expiresAt: Math.min(exp, iat + maxTokenAge) * 1000 };
+        const { sub, device_id, sid, exp, iat } = claims.data;
+        return { userId: sub, deviceId: device_id, sessionId: sid, expiresAt: Math.min(exp, iat + maxTokenAge) * 1000 };
       } catch (error) {
         if (error instanceof errors.JOSEError) return null;
         throw error;
